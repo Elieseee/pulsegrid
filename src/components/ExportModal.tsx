@@ -69,16 +69,27 @@ export function ExportModal({
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
+      <div
+        className="modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="export-modal-title"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="modal-header">
-          <div className="segmented">
+          <div className="segmented" role="tablist" aria-label="Export format">
             <button
+              id="export-modal-title"
+              role="tab"
+              aria-selected={tab === "mermaid"}
               className={`seg-btn ${tab === "mermaid" ? "active" : ""}`}
               onClick={() => setTab("mermaid")}
             >
               Mermaid Diagram
             </button>
             <button
+              role="tab"
+              aria-selected={tab === "json"}
               className={`seg-btn ${tab === "json" ? "active" : ""}`}
               onClick={() => {
                 setTab("json");
@@ -99,15 +110,16 @@ export function ExportModal({
               <p className="hint-text">
                 Paste directly into GitHub READMEs, Pull Requests, or Notion documentation.
               </p>
-              <textarea className="code-area" readOnly value={mermaidText} />
+              <textarea className="code-area" readOnly value={mermaidText} aria-label="Mermaid diagram output" />
             </>
           ) : (
             <>
               <p className="hint-text">
-                Edit or paste a PulseGrid JSON topology to import it directly onto the canvas.
+                Edit or paste a PulseGrid JSON topology (v1 or v2) to import it onto the canvas.
               </p>
               <textarea
-                className="code-area"
+                className="code-area editable"
+                aria-label="Topology JSON editor"
                 value={importDraft || jsonText}
                 onChange={(e) => {
                   setImportDraft(e.target.value);

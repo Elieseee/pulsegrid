@@ -1,7 +1,8 @@
-import { Trash2 } from "lucide-react";
+import { ShieldAlert, TrendingUp, Trash2 } from "lucide-react";
 import type {
   FaultType,
   GlobalMetrics,
+  IncidentEvent,
   NodeRuntimeMetrics,
   SimEdge,
   SimNode,
@@ -12,7 +13,9 @@ interface InspectorPanelProps {
   selectedNodeMetrics: NodeRuntimeMetrics | null;
   selectedEdge: SimEdge | null;
   nodes: readonly SimNode[];
+  edges: readonly SimEdge[];
   globalMetrics: GlobalMetrics;
+  events: readonly IncidentEvent[];
   onUpdateNode: (id: string, patch: Partial<Omit<SimNode, "id">>) => void;
   onDeleteNode: (id: string) => void;
   onUpdateEdgeLatency: (edgeId: string, latencyMs: number) => void;
@@ -27,12 +30,20 @@ const FAULT_OPTIONS: ReadonlyArray<{ id: FaultType; label: string }> = [
   { id: "cache_flush", label: "Cache Flush" },
 ];
 
+const EVENT_COLORS: Record<IncidentEvent["severity"], string> = {
+  info: "#38bdf8",
+  warn: "#f59e0b",
+  critical: "#f43f5e",
+};
+
 export function InspectorPanel({
   selectedNode,
   selectedNodeMetrics,
   selectedEdge,
   nodes,
+  edges,
   globalMetrics,
+  events,
   onUpdateNode,
   onDeleteNode,
   onUpdateEdgeLatency,
@@ -120,18 +131,22 @@ export function InspectorPanel({
 
           <label className="field">
             <span className="field-row">
-              <span>Replicas (horizontal scale)</span>
+              <span>Replicas</span>
               <code>x{selectedNode.replicas}</code>
             </span>
             <input
               type="range"
               min={1}
-              max={10}
+              max={12}
               step={1}
               value={selectedNode.replicas}
-              onChange={(e) =>
-                onUpdateNode(selectedNode.id, { replicas: Number(e.target.value) })
-              }
+              onChange={(e) => {
+                const replicas = Number(e.target.value);
+                onUpdateNode(selectedNode.id, {
+                  replicas,
+                  maxReplicas: Math.max(selectedNode.maxReplicas, replicas),
+                });
+              }}
             />
           </label>
 
@@ -149,6 +164,84 @@ export function InspectorPanel({
                 value={selectedNode.cacheHitRate}
                 onChange={(e) =>
                   onUpdateNode(selectedNode.id, { cacheHitRate: Number(e.target.value) })
+                }
+              />
+            </label>
+          )}
+        </div>
+
+        <div className="panel-section">
+          <div className="section-title">Resilience &amp; Scaling</div>
+          <div className="toggle-row">
+            <span className="toggle-label">
+              <ShieldAlert size={13} color="#a78bfa" />
+              Circuit Breaker
+            </span>
+            <button
+              className={`toggle-btn ${selectedNode.circuitBreakerEnabled ? "on" : ""}`}
+              onClick={() =>
+                onUpdateNode(selectedNode.id, {
+                  circuitBreakerEnabled: !selectedNode.circuitBreakerEnabled,
+                })
+              }
+            >
+              {selectedNode.circuitBreakerEnabled
+                ? selectedNodeMetrics.circuitState.replace("_", " ").toUpperCase()
+                : "OFF"}
+            </button>
+          </div>
+
+          <label className="field">
+            <span className="field-row">
+              <span>Max retries</span>
+              <code>
+                {selectedNode.maxRetries}
+                {selectedNodeMetrics.retryAmplificationRps > 0
+                  ? ` (+${selectedNodeMetrics.retryAmplificationRps} rps)`
+                  : ""}
+              </code>
+            </span>
+            <input
+              type="range"
+              min={0}
+              max={3}
+              step={1}
+              value={selectedNode.maxRetries}
+              onChange={(e) =>
+                onUpdateNode(selectedNode.id, { maxRetries: Number(e.target.value) })
+              }
+            />
+          </label>
+
+          <div className="toggle-row">
+            <span className="toggle-label">
+              <TrendingUp size={13} color="#22d3ee" />
+              Auto-Scale (HPA)
+            </span>
+            <button
+              className={`toggle-btn ${selectedNode.autoScale ? "on" : ""}`}
+              onClick={() =>
+                onUpdateNode(selectedNode.id, { autoScale: !selectedNode.autoScale })
+              }
+            >
+              {selectedNode.autoScale ? "ON" : "OFF"}
+            </button>
+          </div>
+
+          {selectedNode.autoScale && (
+            <label className="field">
+              <span className="field-row">
+                <span>Max replicas</span>
+                <code>x{selectedNode.maxReplicas}</code>
+              </span>
+              <input
+                type="range"
+                min={Math.max(2, selectedNode.minReplicas)}
+                max={12}
+                step={1}
+                value={selectedNode.maxReplicas}
+                onChange={(e) =>
+                  onUpdateNode(selectedNode.id, { maxReplicas: Number(e.target.value) })
                 }
               />
             </label>
@@ -224,8 +317,10 @@ export function InspectorPanel({
         <div className="section-title">System Overview</div>
         <div className="stat-grid">
           <div className="stat-card">
-            <div className="stat-k">Nodes</div>
-            <div className="stat-v">{nodes.length}</div>
+            <div className="stat-k">Topology</div>
+            <div className="stat-v" style={{ fontSize: 12 }}>
+              {nodes.length}N / {edges.length}L
+            </div>
           </div>
           <div className="stat-card">
             <div className="stat-k">SLA Status</div>
@@ -242,12 +337,31 @@ export function InspectorPanel({
           >
             <strong>Active Bottleneck:</strong> {globalMetrics.bottleneckReason}
           </div>
+        ) : globalMetrics.slaStatus !== "PASSING" ? (
+          <div className="bottleneck-box">
+            <strong>Recovering:</strong> Rolling 6s latency window is stabilizing back toward SLA.
+          </div>
         ) : (
           <p className="hint-text">
-            All services are operating with healthy headroom. Try raising Traffic RPS or
-            triggering a Chaos scenario to stress-test the topology.
+            All services are operating with healthy headroom. Try raising Traffic RPS, enabling
+            Circuit Breakers, or triggering a Chaos scenario.
           </p>
         )}
+      </div>
+
+      <div className="panel-section">
+        <div className="section-title">Live Incident Feed</div>
+        <div className="incident-feed">
+          {events.slice(0, 6).map((ev) => (
+            <div key={ev.id} className="incident-item">
+              <span className="dot" style={{ background: EVENT_COLORS[ev.severity] }} />
+              <span>
+                <span className="incident-time">{ev.timestampSec.toFixed(1)}s</span>
+                {ev.message}
+              </span>
+            </div>
+          ))}
+        </div>
       </div>
 
       <div className="panel-section">
@@ -256,6 +370,10 @@ export function InspectorPanel({
           <div className="shortcut-row">
             <span>Pause / Resume</span>
             <kbd>Space</kbd>
+          </div>
+          <div className="shortcut-row">
+            <span>Undo / Redo</span>
+            <kbd>Ctrl+Z / Y</kbd>
           </div>
           <div className="shortcut-row">
             <span>Connect mode</span>
@@ -268,10 +386,6 @@ export function InspectorPanel({
           <div className="shortcut-row">
             <span>Delete selected</span>
             <kbd>Del</kbd>
-          </div>
-          <div className="shortcut-row">
-            <span>Cancel / Close</span>
-            <kbd>Esc</kbd>
           </div>
         </div>
       </div>

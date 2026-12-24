@@ -1,23 +1,29 @@
-import { Maximize2 } from "lucide-react";
-import { useCallback, useEffect, useRef } from "react";
-import type { PointerEvent as ReactPointerEvent } from "react";
+import { AlertTriangle, Maximize2, Minus, Plus, Zap } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { PointerEvent as ReactPointerEvent, WheelEvent as ReactWheelEvent } from "react";
 import { NODE_DEFAULTS } from "../engine/presets";
 import type { HealthState, Packet, SimEdge, SimNode, SimulationState } from "../engine/types";
 
 interface CanvasStageProps {
   simRef: React.MutableRefObject<SimulationState>;
+  presetVersion: number;
   selectedNodeId: string | null;
   selectedEdgeId: string | null;
   mode: "select" | "connect";
   connectSourceId: string | null;
+  bottleneckNodeId: string | null;
+  bottleneckReason: string | null;
+  slaStatus: string;
+  surgeRemainingSec: number;
   onSelectNode: (id: string | null) => void;
   onSelectEdge: (id: string | null) => void;
   onMoveNode: (id: string, x: number, y: number) => void;
+  onMoveNodeEnd: () => void;
   onConnectNodes: (sourceId: string, targetId: string) => void;
 }
 
-const NODE_W = 122;
-const NODE_H = 66;
+const NODE_W = 126;
+const NODE_H = 68;
 
 const HEALTH_COLORS: Record<HealthState, string> = {
   healthy: "#34d399",
@@ -50,13 +56,34 @@ function bezierPoint(
   return { x, y };
 }
 
+/** Smart port routing: horizontal ports for forward links, vertical ports when stacked. */
 function edgeCurve(src: SimNode, dst: SimNode) {
+  const dx = dst.x - src.x;
+  const dy = dst.y - src.y;
+  if (Math.abs(dx) < NODE_W * 0.6 && Math.abs(dy) >= NODE_H) {
+    const goingDown = dy >= 0;
+    const x0 = src.x;
+    const y0 = goingDown ? src.y + NODE_H / 2 : src.y - NODE_H / 2;
+    const x3 = dst.x;
+    const y3 = goingDown ? dst.y - NODE_H / 2 : dst.y + NODE_H / 2;
+    const span = Math.max(36, Math.abs(y3 - y0) * 0.45);
+    return {
+      x0,
+      y0,
+      cx1: x0,
+      cy1: goingDown ? y0 + span : y0 - span,
+      cx2: x3,
+      cy2: goingDown ? y3 - span : y3 + span,
+      x3,
+      y3,
+    };
+  }
   const x0 = src.x + NODE_W / 2;
   const y0 = src.y;
   const x3 = dst.x - NODE_W / 2;
   const y3 = dst.y;
-  const dx = Math.max(48, Math.abs(x3 - x0) * 0.5);
-  return { x0, y0, cx1: x0 + dx, cy1: y0, cx2: x3 - dx, cy2: y3, x3, y3 };
+  const handle = Math.max(44, Math.abs(x3 - x0) * 0.5);
+  return { x0, y0, cx1: x0 + handle, cy1: y0, cx2: x3 - handle, cy2: y3, x3, y3 };
 }
 
 function drawRoundedRect(
@@ -112,37 +139,39 @@ function drawEdge(
   if (!src || !dst) return;
   const c = edgeCurve(src, dst);
   const dstHealth = sim.nodeMetrics[dst.id]?.health ?? "healthy";
+  const srcCbOpen = sim.nodeMetrics[src.id]?.circuitState === "open";
 
   ctx.beginPath();
   ctx.moveTo(c.x0, c.y0);
   ctx.bezierCurveTo(c.cx1, c.cy1, c.cx2, c.cy2, c.x3, c.y3);
   ctx.lineWidth = isSelected ? 3 : 1.75;
-  ctx.strokeStyle = isSelected
-    ? "#22d3ee"
-    : dstHealth === "down"
-      ? "rgba(244, 63, 94, 0.55)"
-      : dstHealth === "overloaded"
-        ? "rgba(244, 63, 94, 0.42)"
-        : "rgba(100, 116, 139, 0.45)";
+  if (srcCbOpen) {
+    ctx.setLineDash([5, 5]);
+    ctx.strokeStyle = "rgba(167, 139, 250, 0.6)";
+  } else {
+    ctx.setLineDash([]);
+    ctx.strokeStyle = isSelected
+      ? "#22d3ee"
+      : dstHealth === "down"
+        ? "rgba(244, 63, 94, 0.58)"
+        : dstHealth === "overloaded"
+          ? "rgba(244, 63, 94, 0.42)"
+          : "rgba(100, 116, 139, 0.45)";
+  }
   ctx.stroke();
+  ctx.setLineDash([]);
 
   const angle = Math.atan2(c.y3 - c.cy2, c.x3 - c.cx2);
-  const ax = c.x3 - 2;
-  const ay = c.y3;
   ctx.beginPath();
-  ctx.moveTo(ax, ay);
-  ctx.lineTo(ax - 7 * Math.cos(angle - 0.4), ay - 7 * Math.sin(angle - 0.4));
-  ctx.lineTo(ax - 7 * Math.cos(angle + 0.4), ay - 7 * Math.sin(angle + 0.4));
+  ctx.moveTo(c.x3, c.y3);
+  ctx.lineTo(c.x3 - 7 * Math.cos(angle - 0.42), c.y3 - 7 * Math.sin(angle - 0.42));
+  ctx.lineTo(c.x3 - 7 * Math.cos(angle + 0.42), c.y3 - 7 * Math.sin(angle + 0.42));
   ctx.closePath();
-  ctx.fillStyle = isSelected ? "#22d3ee" : "rgba(148, 163, 184, 0.65)";
+  ctx.fillStyle = isSelected ? "#22d3ee" : srcCbOpen ? "#a78bfa" : "rgba(148, 163, 184, 0.65)";
   ctx.fill();
 }
 
-function drawPacket(
-  ctx: CanvasRenderingContext2D,
-  pkt: Packet,
-  nodeById: Map<string, SimNode>,
-) {
+function drawPacket(ctx: CanvasRenderingContext2D, pkt: Packet, nodeById: Map<string, SimNode>) {
   const src = nodeById.get(pkt.sourceId);
   const dst = nodeById.get(pkt.targetId);
   if (!src || !dst) return;
@@ -159,6 +188,25 @@ function drawPacket(
   ctx.arc(pt.x, pt.y, 2.8, 0, Math.PI * 2);
   ctx.fillStyle = color;
   ctx.fill();
+}
+
+function drawTopChip(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  text: string,
+  bg: string,
+  fg: string,
+) {
+  drawRoundedRect(ctx, x, y, w, 14, 4);
+  ctx.fillStyle = bg;
+  ctx.fill();
+  ctx.font = "700 8px ui-monospace, SFMono-Regular, Menlo, monospace";
+  ctx.fillStyle = fg;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(text, x + w / 2, y + 7.5);
 }
 
 function drawNodeCard(
@@ -187,21 +235,14 @@ function drawNodeCard(
   ctx.stroke();
   ctx.restore();
 
-  drawRoundedRect(ctx, x + 8, y + 7, 30, 14, 4);
-  ctx.fillStyle = `${spec.color}26`;
-  ctx.fill();
-  ctx.font = "700 8.5px ui-monospace, SFMono-Regular, Menlo, monospace";
-  ctx.fillStyle = spec.color;
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-  ctx.fillText(spec.shortCode, x + 23, y + 14.5);
+  drawTopChip(ctx, x + 8, y + 7, 30, spec.shortCode, `${spec.color}26`, spec.color);
+
+  if (node.autoScale) {
+    drawTopChip(ctx, x + 42, y + 7, 26, "HPA", "rgba(34, 211, 238, 0.14)", "#22d3ee");
+  }
 
   if (node.replicas > 1) {
-    drawRoundedRect(ctx, x + NODE_W - 28, y + 7, 21, 14, 4);
-    ctx.fillStyle = "rgba(148, 163, 184, 0.14)";
-    ctx.fill();
-    ctx.fillStyle = "#cbd5e1";
-    ctx.fillText(`x${node.replicas}`, x + NODE_W - 17.5, y + 14.5);
+    drawTopChip(ctx, x + NODE_W - 29, y + 7, 21, `x${node.replicas}`, "rgba(148,163,184,0.14)", "#cbd5e1");
   } else {
     ctx.beginPath();
     ctx.arc(x + NODE_W - 13, y + 14, 3.5, 0, Math.PI * 2);
@@ -212,15 +253,16 @@ function drawNodeCard(
   ctx.font = "600 11px Inter, system-ui, sans-serif";
   ctx.fillStyle = "#f1f5f9";
   ctx.textAlign = "left";
-  ctx.fillText(node.label.slice(0, 16), x + 8, y + 33);
+  ctx.textBaseline = "middle";
+  ctx.fillText(node.label.slice(0, 16), x + 8, y + 34);
 
   const barW = NODE_W - 16;
   const utilPct = Math.max(0, Math.min(1, metric?.utilization ?? 0));
-  drawRoundedRect(ctx, x + 8, y + 43, barW, 4, 2);
+  drawRoundedRect(ctx, x + 8, y + 45, barW, 4, 2);
   ctx.fillStyle = "#1e293b";
   ctx.fill();
   if (utilPct > 0.01) {
-    drawRoundedRect(ctx, x + 8, y + 43, Math.max(4, barW * utilPct), 4, 2);
+    drawRoundedRect(ctx, x + 8, y + 45, Math.max(4, barW * utilPct), 4, 2);
     ctx.fillStyle = healthColor;
     ctx.fill();
   }
@@ -228,43 +270,52 @@ function drawNodeCard(
   ctx.font = "500 9.5px ui-monospace, SFMono-Regular, Menlo, monospace";
   ctx.fillStyle = "#94a3b8";
   ctx.textAlign = "left";
-  ctx.fillText(`${metric?.currentRps ?? 0} rps`, x + 8, y + 56);
+  ctx.fillText(`${metric?.currentRps ?? 0} rps`, x + 8, y + 58);
   ctx.textAlign = "right";
   ctx.fillStyle = health === "down" ? "#fda4af" : "#94a3b8";
   ctx.fillText(
     health === "down" ? "DOWN" : `${metric?.p95LatencyMs ?? node.baseLatencyMs}ms`,
     x + NODE_W - 8,
-    y + 56,
+    y + 58,
   );
 
+  // Above-card status chips (fault or circuit breaker state)
   if (node.fault !== "none") {
     const faultText = node.fault.replace("_", " ").toUpperCase();
-    drawRoundedRect(ctx, x + 12, y - 16, NODE_W - 24, 14, 4);
-    ctx.fillStyle = "#be123c";
-    ctx.fill();
-    ctx.font = "700 8px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillStyle = "#fff1f2";
-    ctx.textAlign = "center";
-    ctx.fillText(faultText, x + NODE_W / 2, y - 8.5);
+    drawTopChip(ctx, x + 10, y - 16, NODE_W - 20, faultText, "#be123c", "#fff1f2");
+  } else if (metric?.circuitState === "open") {
+    drawTopChip(ctx, x + 16, y - 16, NODE_W - 32, "CB OPEN", "#6d28d9", "#ede9fe");
+  } else if (metric?.circuitState === "half_open") {
+    drawTopChip(ctx, x + 16, y - 16, NODE_W - 32, "CB HALF", "#b45309", "#fef3c7");
   }
 }
 
 export function CanvasStage({
   simRef,
+  presetVersion,
   selectedNodeId,
   selectedEdgeId,
   mode,
   connectSourceId,
+  bottleneckNodeId,
+  bottleneckReason,
+  slaStatus,
+  surgeRemainingSec,
   onSelectNode,
   onSelectEdge,
   onMoveNode,
+  onMoveNodeEnd,
   onConnectNodes,
 }: CanvasStageProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const viewRef = useRef({ scale: 1, offsetX: 0, offsetY: 0, w: 960, h: 540 });
-  const dragRef = useRef<{ nodeId: string; dx: number; dy: number } | null>(null);
+  const dragRef = useRef<{ nodeId: string; dx: number; dy: number; moved: boolean } | null>(null);
+  const panRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
   const cursorWorldRef = useRef<{ x: number; y: number } | null>(null);
+  const [zoomPct, setZoomPct] = useState(100);
+  const [isPanning, setIsPanning] = useState(false);
+
   const statePropsRef = useRef({ selectedNodeId, selectedEdgeId, mode, connectSourceId });
   statePropsRef.current = { selectedNodeId, selectedEdgeId, mode, connectSourceId };
 
@@ -275,19 +326,33 @@ export function CanvasStage({
       view.scale = 1;
       view.offsetX = 0;
       view.offsetY = 0;
+      setZoomPct(100);
       return;
     }
-    const minX = Math.min(...nodes.map((n) => n.x - NODE_W / 2)) - 44;
-    const maxX = Math.max(...nodes.map((n) => n.x + NODE_W / 2)) + 44;
-    const minY = Math.min(...nodes.map((n) => n.y - NODE_H / 2)) - 44;
-    const maxY = Math.max(...nodes.map((n) => n.y + NODE_H / 2)) + 48;
+    const minX = Math.min(...nodes.map((n) => n.x - NODE_W / 2)) - 42;
+    const maxX = Math.max(...nodes.map((n) => n.x + NODE_W / 2)) + 42;
+    const minY = Math.min(...nodes.map((n) => n.y - NODE_H / 2)) - 52;
+    const maxY = Math.max(...nodes.map((n) => n.y + NODE_H / 2)) + 52;
     const bw = Math.max(200, maxX - minX);
     const bh = Math.max(200, maxY - minY);
-    const scale = Math.min(1.18, Math.max(0.45, Math.min(view.w / bw, view.h / bh)));
+    const scale = Math.min(1.16, Math.max(0.4, Math.min(view.w / bw, view.h / bh)));
     view.scale = scale;
     view.offsetX = (view.w - bw * scale) / 2 - minX * scale;
     view.offsetY = (view.h - bh * scale) / 2 - minY * scale;
+    setZoomPct(Math.round(scale * 100));
   }, [simRef]);
+
+  const adjustZoom = useCallback((factor: number, centerX?: number, centerY?: number) => {
+    const v = viewRef.current;
+    const cx = centerX ?? v.w / 2;
+    const cy = centerY ?? v.h / 2;
+    const nextScale = Math.min(2.2, Math.max(0.4, v.scale * factor));
+    const ratio = nextScale / v.scale;
+    v.offsetX = cx - (cx - v.offsetX) * ratio;
+    v.offsetY = cy - (cy - v.offsetY) * ratio;
+    v.scale = nextScale;
+    setZoomPct(Math.round(nextScale * 100));
+  }, []);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -309,6 +374,10 @@ export function CanvasStage({
     resize();
     return () => ro.disconnect();
   }, [fitToView]);
+
+  useEffect(() => {
+    fitToView();
+  }, [presetVersion, fitToView]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -368,12 +437,11 @@ export function CanvasStage({
     return () => cancelAnimationFrame(rafId);
   }, [simRef]);
 
-  function toWorld(e: ReactPointerEvent<HTMLCanvasElement>) {
-    const rect = e.currentTarget.getBoundingClientRect();
-    const sx = e.clientX - rect.left;
-    const sy = e.clientY - rect.top;
+  function toWorld(clientX: number, clientY: number, rect: DOMRect) {
+    const sx = clientX - rect.left;
+    const sy = clientY - rect.top;
     const v = viewRef.current;
-    return { x: (sx - v.offsetX) / v.scale, y: (sy - v.offsetY) / v.scale };
+    return { x: (sx - v.offsetX) / v.scale, y: (sy - v.offsetY) / v.scale, sx, sy };
   }
 
   function hitTestNode(wx: number, wy: number): SimNode | null {
@@ -401,26 +469,22 @@ export function CanvasStage({
       const c = edgeCurve(src, dst);
       for (let i = 1; i <= 15; i++) {
         const pt = bezierPoint(c.x0, c.y0, c.cx1, c.cy1, c.cx2, c.cy2, c.x3, c.y3, i / 16);
-        const dist = Math.hypot(wx - pt.x, wy - pt.y);
-        if (dist <= 10) return edge;
+        if (Math.hypot(wx - pt.x, wy - pt.y) <= 10) return edge;
       }
     }
     return null;
   }
 
   function handlePointerDown(e: ReactPointerEvent<HTMLCanvasElement>) {
-    const { x, y } = toWorld(e);
+    const rect = e.currentTarget.getBoundingClientRect();
+    const { x, y, sx, sy } = toWorld(e.clientX, e.clientY, rect);
     const hitNode = hitTestNode(x, y);
 
     if (mode === "connect") {
       if (hitNode) {
-        if (!connectSourceId) {
-          onSelectNode(hitNode.id);
-        } else if (connectSourceId !== hitNode.id) {
-          onConnectNodes(connectSourceId, hitNode.id);
-        } else {
-          onSelectNode(null);
-        }
+        if (!connectSourceId) onSelectNode(hitNode.id);
+        else if (connectSourceId !== hitNode.id) onConnectNodes(connectSourceId, hitNode.id);
+        else onSelectNode(null);
       } else {
         onSelectNode(null);
       }
@@ -429,7 +493,7 @@ export function CanvasStage({
 
     if (hitNode) {
       onSelectNode(hitNode.id);
-      dragRef.current = { nodeId: hitNode.id, dx: x - hitNode.x, dy: y - hitNode.y };
+      dragRef.current = { nodeId: hitNode.id, dx: x - hitNode.x, dy: y - hitNode.y, moved: false };
       e.currentTarget.setPointerCapture(e.pointerId);
       return;
     }
@@ -437,44 +501,98 @@ export function CanvasStage({
     const hitEdge = hitTestEdge(x, y);
     if (hitEdge) {
       onSelectEdge(hitEdge.id);
-    } else {
-      onSelectNode(null);
-      onSelectEdge(null);
+      return;
     }
+
+    onSelectNode(null);
+    onSelectEdge(null);
+    panRef.current = {
+      startX: sx,
+      startY: sy,
+      origX: viewRef.current.offsetX,
+      origY: viewRef.current.offsetY,
+    };
+    setIsPanning(true);
+    e.currentTarget.setPointerCapture(e.pointerId);
   }
 
   function handlePointerMove(e: ReactPointerEvent<HTMLCanvasElement>) {
-    const { x, y } = toWorld(e);
+    const rect = e.currentTarget.getBoundingClientRect();
+    const { x, y, sx, sy } = toWorld(e.clientX, e.clientY, rect);
     cursorWorldRef.current = { x, y };
+
     if (dragRef.current) {
+      dragRef.current.moved = true;
       onMoveNode(dragRef.current.nodeId, Math.round(x - dragRef.current.dx), Math.round(y - dragRef.current.dy));
+      return;
+    }
+
+    if (panRef.current) {
+      viewRef.current.offsetX = panRef.current.origX + (sx - panRef.current.startX);
+      viewRef.current.offsetY = panRef.current.origY + (sy - panRef.current.startY);
     }
   }
 
   function handlePointerUp(e: ReactPointerEvent<HTMLCanvasElement>) {
     if (dragRef.current) {
+      const didMove = dragRef.current.moved;
       e.currentTarget.releasePointerCapture(e.pointerId);
       dragRef.current = null;
+      if (didMove) onMoveNodeEnd();
     }
+    if (panRef.current) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+      panRef.current = null;
+      setIsPanning(false);
+    }
+  }
+
+  function handleWheel(e: ReactWheelEvent<HTMLCanvasElement>) {
+    e.preventDefault();
+    const rect = e.currentTarget.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+    const factor = e.deltaY < 0 ? 1.1 : 0.91;
+    adjustZoom(factor, sx, sy);
   }
 
   return (
     <main className="canvas-stage" ref={containerRef}>
       <canvas
         ref={canvasRef}
+        className={mode === "connect" ? "connect-cursor" : isPanning ? "grabbing" : ""}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
+        onWheel={handleWheel}
       />
 
-      {mode === "connect" && (
-        <div className="connect-banner">
-          {connectSourceId
-            ? "Now click a target node to create the link (Esc to cancel)"
-            : "Connect Mode: click the source node"}
-        </div>
-      )}
+      <div className="canvas-banner-stack">
+        {mode === "connect" && (
+          <div className="connect-banner">
+            {connectSourceId
+              ? "Click a target node to create the link (Esc to cancel)"
+              : "Connect Mode: click the source node"}
+          </div>
+        )}
+        {surgeRemainingSec > 0 && (
+          <div className="incident-banner warn">
+            <Zap size={13} />
+            3x Traffic Surge active — {Math.ceil(surgeRemainingSec)}s remaining
+          </div>
+        )}
+        {bottleneckReason && (
+          <button
+            className={`incident-banner ${slaStatus === "BREACHED" ? "" : "warn"}`}
+            onClick={() => bottleneckNodeId && onSelectNode(bottleneckNodeId)}
+            title="Click to inspect bottleneck node"
+          >
+            <AlertTriangle size={13} />
+            {bottleneckReason}
+          </button>
+        )}
+      </div>
 
       <div className="canvas-legend">
         <span className="legend-item">
@@ -492,6 +610,23 @@ export function CanvasStage({
       </div>
 
       <div className="canvas-overlay-br">
+        <button
+          className="btn btn-sm btn-icon"
+          onClick={() => adjustZoom(0.85)}
+          aria-label="Zoom out"
+          title="Zoom out"
+        >
+          <Minus size={13} />
+        </button>
+        <span className="zoom-readout">{zoomPct}%</span>
+        <button
+          className="btn btn-sm btn-icon"
+          onClick={() => adjustZoom(1.18)}
+          aria-label="Zoom in"
+          title="Zoom in"
+        >
+          <Plus size={13} />
+        </button>
         <button className="btn btn-sm" onClick={fitToView} title="Fit topology to viewport">
           <Maximize2 size={13} />
           Fit View
