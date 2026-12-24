@@ -17,11 +17,25 @@ export type FaultType =
   | "packet_loss"
   | "cache_flush";
 
+export type CircuitState = "closed" | "open" | "half_open";
+
 export type TrafficPattern = "steady" | "spike" | "wave" | "stress";
 
 export type SlaStatus = "PASSING" | "DEGRADED" | "BREACHED";
 
 export type ChaosScenario = "kill_db" | "flush_cache" | "spike" | "clear";
+
+export interface IncidentEvent {
+  id: number;
+  timestampSec: number;
+  severity: "info" | "warn" | "critical";
+  message: string;
+}
+
+export interface LatencySample {
+  timeSec: number;
+  ms: number;
+}
 
 export interface SimNode {
   id: string;
@@ -35,6 +49,11 @@ export interface SimNode {
   cacheHitRate: number;
   errorRate: number;
   fault: FaultType;
+  circuitBreakerEnabled: boolean;
+  maxRetries: number;
+  autoScale: boolean;
+  minReplicas: number;
+  maxReplicas: number;
 }
 
 export interface SimEdge {
@@ -62,6 +81,10 @@ export interface NodeRuntimeMetrics {
   errorPercent: number;
   queueDepth: number;
   health: HealthState;
+  circuitState: CircuitState;
+  circuitTimerSec: number;
+  retryAmplificationRps: number;
+  scaleCooldownSec: number;
   totalProcessed: number;
   totalErrors: number;
 }
@@ -94,13 +117,16 @@ export interface SimulationState {
   nodeMetrics: Record<string, NodeRuntimeMetrics>;
   globalMetrics: GlobalMetrics;
   history: TelemetryPoint[];
+  events: IncidentEvent[];
+  nextEventId: number;
   elapsedSec: number;
   targetRps: number;
   trafficPattern: TrafficPattern;
+  surgeRemainingSec: number;
   nextPacketId: number;
   spawnAccumulator: number;
   rrCounters: Record<string, number>;
-  latencyWindow: number[];
+  latencySamples: LatencySample[];
   completedInWindow: number;
   errorsInWindow: number;
   sampleAccumulatorSec: number;

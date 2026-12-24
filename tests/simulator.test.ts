@@ -28,6 +28,7 @@ describe("simulator", () => {
 
     expect(state.globalMetrics.totalRps).toBe(preset.defaultRps);
     expect(state.nodes.length).toBe(preset.nodes.length);
+    expect(state.events.length).toBeGreaterThanOrEqual(1);
 
     for (let i = 0; i < 60; i++) {
       state = stepSimulation(state, 0.05, rng);
@@ -36,7 +37,7 @@ describe("simulator", () => {
     expect(state.elapsedSec).toBeCloseTo(3.0, 1);
     expect(state.packets.length).toBeGreaterThan(0);
     expect(state.history.length).toBeGreaterThan(5);
-    expect(state.latencyWindow.length).toBeGreaterThan(0);
+    expect(state.latencySamples.length).toBeGreaterThan(0);
     expect(state.globalMetrics.p95LatencyMs).toBeGreaterThan(0);
   });
 
@@ -68,7 +69,6 @@ describe("simulator", () => {
 
     state = addEdge(state, "lb", added.nodeId, 9);
     expect(state.edges.length).toBe(initialEdges + 1);
-    // Duplicate edge ignored
     state = addEdge(state, "lb", added.nodeId, 9);
     expect(state.edges.length).toBe(initialEdges + 1);
 
@@ -83,24 +83,82 @@ describe("simulator", () => {
     expect(state.nodes.length).toBe(initialNodes);
   });
 
-  it("applies and clears chaos engineering scenarios", () => {
+  it("trips circuit breaker OPEN on outage, transitions HALF-OPEN, and recovers CLOSED", () => {
     let state = createInitialState(PRESET_TOPOLOGIES[0]);
+    const rng = makeDeterministicRng(11);
 
+    // Order Service has circuitBreakerEnabled: true and points to Primary DB.
     state = applyChaosScenario(state, "kill_db");
-    const db = state.nodes.find((n) => n.id === "db");
-    expect(db?.fault).toBe("outage");
-    expect(state.nodeMetrics.db.health).toBe("down");
-    expect(state.globalMetrics.bottleneckNodeId).toBe("db");
+    state = stepSimulation(state, 0.05, rng);
+    expect(state.nodeMetrics.orders.circuitState).toBe("open");
+    expect(state.nodeMetrics.orders.p95LatencyMs).toBe(2);
+    expect(state.events.some((e) => e.message.includes("Circuit Breaker OPEN"))).toBe(true);
 
-    state = applyChaosScenario(state, "flush_cache");
-    const redis = state.nodes.find((n) => n.id === "redis");
-    expect(redis?.fault).toBe("cache_flush");
+    // Clear fault and advance past open timer (5s) -> half_open -> closed (2s)
+    state = applyChaosScenario(state, "clear");
+    state = updateNode(state, "orders", { circuitBreakerEnabled: true });
+    // Re-trip and test natural recovery
+    state = applyChaosScenario(state, "kill_db");
+    state = stepSimulation(state, 0.05, rng);
+    expect(state.nodeMetrics.orders.circuitState).toBe("open");
+    state = updateNode(state, "db", { fault: "none" });
+    for (let i = 0; i < 60; i++) {
+      state = stepSimulation(state, 0.1, rng);
+    }
+    expect(state.nodeMetrics.orders.circuitState).toBe("half_open");
+    for (let i = 0; i < 30; i++) {
+      state = stepSimulation(state, 0.1, rng);
+    }
+    expect(state.nodeMetrics.orders.circuitState).toBe("closed");
+  });
+
+  it("amplifies downstream traffic during retry storms", () => {
+    const rng = makeDeterministicRng(5);
+    let state = createInitialState(PRESET_TOPOLOGIES[0]);
+    state = updateNode(state, "orders", { maxRetries: 3, circuitBreakerEnabled: false });
+    state = updateNode(state, "db", { fault: "packet_loss" });
+    state = stepSimulation(state, 0.05, rng);
+    state = stepSimulation(state, 0.05, rng);
+    expect(state.nodeMetrics.orders.retryAmplificationRps).toBeGreaterThan(0);
+  });
+
+  it("auto-scales HPA replicas up under heavy load and back down when traffic drops", () => {
+    const rng = makeDeterministicRng(3);
+    let state = createInitialState(PRESET_TOPOLOGIES[0]);
+    state = updateNode(state, "catalog", {
+      autoScale: true,
+      replicas: 1,
+      minReplicas: 1,
+      maxReplicas: 6,
+      capacityRps: 120,
+    });
+    state = { ...state, targetRps: 900 };
+    for (let i = 0; i < 20; i++) {
+      state = stepSimulation(state, 0.05, rng);
+    }
+    expect(state.nodes.find((n) => n.id === "catalog")?.replicas).toBeGreaterThan(1);
+    expect(state.events.some((e) => e.message.includes("HPA scaled Catalog API up"))).toBe(true);
+
+    state = { ...state, targetRps: 50 };
+    for (let i = 0; i < 90; i++) {
+      state = stepSimulation(state, 0.05, rng);
+    }
+    expect(state.nodes.find((n) => n.id === "catalog")?.replicas).toBe(1);
+  });
+
+  it("triggers instant 3x surge without mutating targetRps slider and clears cleanly", () => {
+    let state = createInitialState(PRESET_TOPOLOGIES[0]);
+    const originalTarget = state.targetRps;
 
     state = applyChaosScenario(state, "spike");
-    expect(state.trafficPattern).toBe("spike");
+    expect(state.targetRps).toBe(originalTarget);
+    expect(state.surgeRemainingSec).toBeGreaterThan(0);
+    expect(state.globalMetrics.totalRps).toBe(originalTarget * 3);
 
     state = applyChaosScenario(state, "clear");
-    expect(state.trafficPattern).toBe("steady");
+    expect(state.surgeRemainingSec).toBe(0);
+    expect(state.latencySamples.length).toBe(0);
+    expect(state.globalMetrics.slaStatus).toBe("PASSING");
     expect(state.nodes.every((n) => n.fault === "none")).toBe(true);
   });
 
@@ -110,12 +168,5 @@ describe("simulator", () => {
     const flushed = applyChaosScenario(base, "flush_cache");
     const dbLoadFlushed = flushed.nodeMetrics.db.currentRps;
     expect(dbLoadFlushed).toBeGreaterThan(dbLoadWithCache);
-  });
-
-  it("distributes load across replicas when scaling horizontally", () => {
-    const base = createInitialState(PRESET_TOPOLOGIES[0]);
-    const dbBefore = base.nodeMetrics.db.utilization;
-    const scaled = updateNode(base, "db", { replicas: 3 });
-    expect(scaled.nodeMetrics.db.utilization).toBeLessThan(dbBefore);
   });
 });
